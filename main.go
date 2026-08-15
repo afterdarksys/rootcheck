@@ -78,9 +78,24 @@ type target struct {
 }
 
 func main() {
-	timeout := flag.Duration("timeout", 3*time.Second, "per-query timeout")
-	ipVersion := flag.String("ip", "4", "root server address family: 4 or 6")
-	showAll := flag.Bool("all", false, "show every root server response instead of a consensus summary")
+	timeout := 3 * time.Second
+	ipVersion := "4"
+	showAll := false
+	short := false
+	verbosity := "summary"
+	showHelp := false
+	flag.BoolVar(&showHelp, "help", showHelp, "show help")
+	flag.BoolVar(&showHelp, "h", showHelp, "alias for -help")
+	flag.DurationVar(&timeout, "timeout", timeout, "per-query timeout")
+	flag.DurationVar(&timeout, "t", timeout, "alias for -timeout")
+	flag.StringVar(&ipVersion, "ip", ipVersion, "root server address family: 4 or 6")
+	flag.StringVar(&ipVersion, "i", ipVersion, "alias for -ip")
+	flag.BoolVar(&showAll, "all", showAll, "show every root server response instead of a consensus summary")
+	flag.BoolVar(&showAll, "a", showAll, "alias for -all")
+	flag.BoolVar(&short, "short", short, "short output: show only records returned by the root")
+	flag.BoolVar(&short, "s", short, "alias for -short")
+	flag.StringVar(&verbosity, "verbosity", verbosity, "output verbosity: short, summary, or all")
+	flag.StringVar(&verbosity, "v", verbosity, "alias for -verbosity")
 	flag.Usage = func() {
 		fmt.Fprintf(flag.CommandLine.Output(), "Usage: rootcheck [flags] <domain-or-tld>\n\n")
 		fmt.Fprintf(flag.CommandLine.Output(), "Queries root servers, then parent registry servers for domain NS delegation.\n\n")
@@ -90,12 +105,26 @@ func main() {
 		os.Exit(2)
 	}
 
+	if showHelp {
+		flag.Usage()
+		return
+	}
 	if flag.NArg() != 1 {
 		flag.Usage()
 		os.Exit(2)
 	}
-	if *ipVersion != "4" && *ipVersion != "6" {
+	if ipVersion != "4" && ipVersion != "6" {
 		fatalf("-ip must be 4 or 6")
+	}
+	outputMode := verbosity
+	if short {
+		outputMode = "short"
+	}
+	if showAll {
+		outputMode = "all"
+	}
+	if outputMode != "short" && outputMode != "summary" && outputMode != "all" {
+		fatalf("-verbosity must be short, summary, or all")
 	}
 
 	target, err := targetFromInput(flag.Arg(0))
@@ -103,16 +132,19 @@ func main() {
 		fatalf("%v", err)
 	}
 
-	rootResults := queryRoots(target.TLD, *ipVersion, *timeout)
+	rootResults := queryRoots(target.TLD, ipVersion, timeout)
 	parentResults := []response(nil)
-	if !target.IsTLD {
-		parentResults = queryParentServers(target.Name, rootResults, *ipVersion, *timeout)
+	if !target.IsTLD && outputMode != "short" {
+		parentResults = queryParentServers(target.Name, rootResults, ipVersion, timeout)
 	}
-	if *showAll {
+	switch outputMode {
+	case "short":
+		printShort(rootResults)
+	case "all":
 		printAll(target, rootResults, parentResults)
-		return
+	default:
+		printSummary(target, rootResults, parentResults)
 	}
-	printSummary(target, rootResults, parentResults)
 }
 
 func normalizeFlagArgs(args []string) []string {
@@ -121,23 +153,48 @@ func normalizeFlagArgs(args []string) []string {
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
-		case arg == "-all" || arg == "--all":
+		case arg == "-h" || arg == "--help":
+			flags = append(flags, "-help")
+		case arg == "-a" || arg == "-all" || arg == "--all":
 			flags = append(flags, "-all")
-		case arg == "-ip" || arg == "--ip" || arg == "-timeout" || arg == "--timeout":
-			flags = append(flags, "-"+strings.TrimLeft(arg, "-"))
+		case arg == "-s" || arg == "-short" || arg == "--short":
+			flags = append(flags, "-short")
+		case arg == "-i" || arg == "-ip" || arg == "--ip":
+			flags = append(flags, "-ip")
 			if i+1 < len(args) {
 				i++
 				flags = append(flags, args[i])
 			}
-		case strings.HasPrefix(arg, "-ip=") || strings.HasPrefix(arg, "--ip="):
-			flags = append(flags, "-ip="+strings.TrimPrefix(strings.TrimPrefix(arg, "--ip="), "-ip="))
-		case strings.HasPrefix(arg, "-timeout=") || strings.HasPrefix(arg, "--timeout="):
-			flags = append(flags, "-timeout="+strings.TrimPrefix(strings.TrimPrefix(arg, "--timeout="), "-timeout="))
+		case arg == "-t" || arg == "-timeout" || arg == "--timeout":
+			flags = append(flags, "-timeout")
+			if i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+		case arg == "-v" || arg == "-verbosity" || arg == "--verbosity":
+			flags = append(flags, "-verbosity")
+			if i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+		case strings.HasPrefix(arg, "-i=") || strings.HasPrefix(arg, "-ip=") || strings.HasPrefix(arg, "--ip="):
+			flags = append(flags, "-ip="+flagValue(arg))
+		case strings.HasPrefix(arg, "-t=") || strings.HasPrefix(arg, "-timeout=") || strings.HasPrefix(arg, "--timeout="):
+			flags = append(flags, "-timeout="+flagValue(arg))
+		case strings.HasPrefix(arg, "-v=") || strings.HasPrefix(arg, "-verbosity=") || strings.HasPrefix(arg, "--verbosity="):
+			flags = append(flags, "-verbosity="+flagValue(arg))
 		default:
 			positionals = append(positionals, arg)
 		}
 	}
 	return append(flags, positionals...)
+}
+
+func flagValue(arg string) string {
+	if _, value, ok := strings.Cut(arg, "="); ok {
+		return value
+	}
+	return ""
 }
 
 func tldFromInput(input string) (string, error) {
@@ -595,6 +652,18 @@ func printDomainSummary(target target, parentResults []response) {
 		}
 		fmt.Printf("  %-20s %-39s rcode=%s authority=%d additional=%d %s\n",
 			res.Server.Name, res.Address, rcodeName(res.RCode), len(res.Authority), len(res.Additional), res.Duration.Round(time.Millisecond))
+	}
+}
+
+func printShort(rootResults []response) {
+	printRecords(consensusRecords(rootResults, typeNS))
+	printRecords(consensusRecords(rootResults, typeDS))
+	printRecords(consensusGlue(rootResults))
+}
+
+func printRecords(records []rr) {
+	for _, rec := range records {
+		fmt.Printf("%s  %d  IN  %s  %s\n", rec.Name, rec.TTL, typeName(rec.Type), rec.Data)
 	}
 }
 

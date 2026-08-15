@@ -8,6 +8,7 @@ and reports that domain's NS delegation.
 go build -o rootcheck .
 ./rootcheck example.com
 ./rootcheck io
+./rootcheck example.com -s
 ./rootcheck example.com --all
 ```
 
@@ -19,10 +20,16 @@ It does not use your recursive resolver.
 Flags:
 
 ```text
-  -all
+  -a, -all, --all
         show every root server response instead of a consensus summary
-  -ip string
+  -h, --help
+        show help
+  -i, -ip, --ip string
         root server address family: 4 or 6 (default "4")
-  -timeout duration
+  -s, -short, --short
+        short output: show only records returned by the root
+  -t, -timeout, --timeout duration
         per-query timeout (default 3s)
+  -v, -verbosity, --verbosity string
+        output verbosity: short, summary, or all (default "summary")
 ```

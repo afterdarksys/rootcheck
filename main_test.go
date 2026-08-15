@@ -46,8 +46,16 @@ func TestTargetFromInput(t *testing.T) {
 }
 
 func TestNormalizeFlagArgs(t *testing.T) {
-	got := normalizeFlagArgs([]string{"example.com", "--all", "--timeout", "1s", "-ip=6"})
-	want := []string{"-all", "-timeout", "1s", "-ip=6", "example.com"}
+	got := normalizeFlagArgs([]string{"example.com", "-a", "--short", "-t", "1s", "-i=6", "--verbosity=summary"})
+	want := []string{"-all", "-short", "-timeout", "1s", "-ip=6", "-verbosity=summary", "example.com"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("normalizeFlagArgs() = %#v, want %#v", got, want)
+	}
+}
+
+func TestNormalizeFlagArgsHelp(t *testing.T) {
+	got := normalizeFlagArgs([]string{"example.com", "--help"})
+	want := []string{"-help", "example.com"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("normalizeFlagArgs() = %#v, want %#v", got, want)
 	}
