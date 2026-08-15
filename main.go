@@ -71,13 +71,19 @@ type response struct {
 	Err        error
 }
 
+type target struct {
+	Name  string
+	TLD   string
+	IsTLD bool
+}
+
 func main() {
 	timeout := flag.Duration("timeout", 3*time.Second, "per-query timeout")
 	ipVersion := flag.String("ip", "4", "root server address family: 4 or 6")
 	showAll := flag.Bool("all", false, "show every root server response instead of a consensus summary")
 	flag.Usage = func() {
 		fmt.Fprintf(flag.CommandLine.Output(), "Usage: rootcheck [flags] <domain-or-tld>\n\n")
-		fmt.Fprintf(flag.CommandLine.Output(), "Queries the DNS root servers directly for the input's TLD delegation.\n\n")
+		fmt.Fprintf(flag.CommandLine.Output(), "Queries root servers, then parent registry servers for domain NS delegation.\n\n")
 		flag.PrintDefaults()
 	}
 	if err := flag.CommandLine.Parse(normalizeFlagArgs(os.Args[1:])); err != nil {
@@ -92,17 +98,21 @@ func main() {
 		fatalf("-ip must be 4 or 6")
 	}
 
-	tld, err := tldFromInput(flag.Arg(0))
+	target, err := targetFromInput(flag.Arg(0))
 	if err != nil {
 		fatalf("%v", err)
 	}
 
-	results := queryRoots(tld, *ipVersion, *timeout)
+	rootResults := queryRoots(target.TLD, *ipVersion, *timeout)
+	parentResults := []response(nil)
+	if !target.IsTLD {
+		parentResults = queryParentServers(target.Name, rootResults, *ipVersion, *timeout)
+	}
 	if *showAll {
-		printAll(tld, results)
+		printAll(target, rootResults, parentResults)
 		return
 	}
-	printSummary(tld, results)
+	printSummary(target, rootResults, parentResults)
 }
 
 func normalizeFlagArgs(args []string) []string {
@@ -131,6 +141,14 @@ func normalizeFlagArgs(args []string) []string {
 }
 
 func tldFromInput(input string) (string, error) {
+	target, err := targetFromInput(input)
+	if err != nil {
+		return "", err
+	}
+	return target.TLD, nil
+}
+
+func targetFromInput(input string) (target, error) {
 	name := strings.TrimSpace(input)
 	name = strings.TrimPrefix(name, "http://")
 	name = strings.TrimPrefix(name, "https://")
@@ -140,26 +158,39 @@ func tldFromInput(input string) (string, error) {
 	name = strings.TrimSuffix(name, ".")
 	name = strings.TrimSpace(name)
 	if name == "" {
-		return "", errors.New("empty domain")
+		return target{}, errors.New("empty domain")
 	}
+	name = strings.ToLower(name)
 	parts := strings.Split(name, ".")
 	tld := strings.ToLower(parts[len(parts)-1])
 	if tld == "" {
-		return "", fmt.Errorf("invalid domain %q", input)
+		return target{}, fmt.Errorf("invalid domain %q", input)
 	}
-	for _, r := range tld {
+	for _, label := range parts {
+		if label == "" {
+			return target{}, fmt.Errorf("invalid domain %q", input)
+		}
+		if len(label) > 63 {
+			return target{}, fmt.Errorf("label %q is longer than 63 octets", label)
+		}
+		if err := validateASCIILabel(label); err != nil {
+			return target{}, err
+		}
+	}
+	return target{Name: name + ".", TLD: tld + ".", IsTLD: len(parts) == 1}, nil
+}
+
+func validateASCIILabel(label string) error {
+	for _, r := range label {
 		if r < 'a' || r > 'z' {
 			if r < '0' || r > '9' {
 				if r != '-' {
-					return "", fmt.Errorf("TLD %q is not an ASCII DNS label; pass IDNs in punycode, for example xn--...", tld)
+					return fmt.Errorf("label %q is not ASCII DNS; pass IDNs in punycode, for example xn--...", label)
 				}
 			}
 		}
 	}
-	if len(tld) > 63 {
-		return "", fmt.Errorf("TLD %q is longer than 63 octets", tld)
-	}
-	return tld + ".", nil
+	return nil
 }
 
 func queryRoots(tld, ipVersion string, timeout time.Duration) []response {
@@ -176,6 +207,51 @@ func queryRoots(tld, ipVersion string, timeout time.Duration) []response {
 		results = append(results, res)
 	}
 	return results
+}
+
+func queryParentServers(qname string, rootResults []response, ipVersion string, timeout time.Duration) []response {
+	delegates := parentDelegates(rootResults, ipVersion)
+	results := make([]response, 0, len(delegates))
+	for _, delegate := range delegates {
+		res, err := queryRoot(delegate, delegate.IPv4, qname, timeout)
+		if err != nil {
+			res = response{Server: delegate, Address: delegate.IPv4, Err: err}
+		}
+		results = append(results, res)
+	}
+	return results
+}
+
+func parentDelegates(results []response, ipVersion string) []rootServer {
+	nsByName := map[string]rr{}
+	addresses := map[string]string{}
+	for _, rec := range consensusRecords(results, typeNS) {
+		nsByName[strings.ToLower(rec.Data)] = rec
+	}
+	wantType := typeA
+	if ipVersion == "6" {
+		wantType = typeAAAA
+	}
+	for _, rec := range consensusGlue(results) {
+		if rec.Type == wantType {
+			addresses[strings.ToLower(rec.Name)] = rec.Data
+		}
+	}
+
+	names := make([]string, 0, len(nsByName))
+	for name := range nsByName {
+		if _, ok := addresses[name]; ok {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+
+	delegates := make([]rootServer, 0, len(names))
+	for _, name := range names {
+		address := addresses[name]
+		delegates = append(delegates, rootServer{Name: nsByName[name].Data, IPv4: address, IPv6: address})
+	}
+	return delegates
 }
 
 func queryRoot(root rootServer, address, qname string, timeout time.Duration) (response, error) {
@@ -425,44 +501,48 @@ func formatRData(packet []byte, rdataOff int, rdata []byte, qtype uint16) string
 	return fmt.Sprintf("%X", rdata)
 }
 
-func printSummary(tld string, results []response) {
-	fmt.Printf("rootcheck %s\n\n", tld)
+func printSummary(target target, rootResults, parentResults []response) {
+	fmt.Printf("rootcheck %s\n\n", target.Name)
 	alive := 0
-	for _, res := range results {
+	for _, res := range rootResults {
 		if res.Err == nil {
 			alive++
 		}
 	}
-	fmt.Printf("queried %d root servers, %d responded\n\n", len(results), alive)
+	fmt.Printf("queried %d root servers for %s, %d responded\n\n", len(rootResults), target.TLD, alive)
 
-	nsRecords := consensusRecords(results, typeNS)
-	glueRecords := consensusGlue(results)
-	if len(nsRecords) == 0 {
-		fmt.Println("No NS delegation records found in root responses.")
+	rootNSRecords := consensusRecords(rootResults, typeNS)
+	rootGlueRecords := consensusGlue(rootResults)
+	if len(rootNSRecords) == 0 {
+		fmt.Println("No TLD NS delegation records found in root responses.")
 	} else {
-		fmt.Println("NS delegation:")
-		for _, rec := range nsRecords {
+		fmt.Println("TLD NS delegation from root:")
+		for _, rec := range rootNSRecords {
 			fmt.Printf("  %s  %d  IN  NS  %s\n", rec.Name, rec.TTL, rec.Data)
 		}
 	}
 
-	dsRecords := consensusRecords(results, typeDS)
-	if len(dsRecords) > 0 {
-		fmt.Println("\nDS records:")
-		for _, rec := range dsRecords {
+	rootDSRecords := consensusRecords(rootResults, typeDS)
+	if len(rootDSRecords) > 0 {
+		fmt.Println("\nTLD DS records from root:")
+		for _, rec := range rootDSRecords {
 			fmt.Printf("  %s  %d  IN  DS  %s\n", rec.Name, rec.TTL, rec.Data)
 		}
 	}
 
-	if len(glueRecords) > 0 {
-		fmt.Println("\nGlue from additional section:")
-		for _, rec := range glueRecords {
+	if len(rootGlueRecords) > 0 {
+		fmt.Println("\nTLD glue from root additional section:")
+		for _, rec := range rootGlueRecords {
 			fmt.Printf("  %s  %d  IN  %s  %s\n", rec.Name, rec.TTL, typeName(rec.Type), rec.Data)
 		}
 	}
 
+	if !target.IsTLD {
+		printDomainSummary(target, parentResults)
+	}
+
 	fmt.Println("\nRoot server status:")
-	for _, res := range results {
+	for _, res := range rootResults {
 		if res.Err != nil {
 			fmt.Printf("  %-20s %-39s error: %v\n", res.Server.Name, res.Address, res.Err)
 			continue
@@ -472,8 +552,62 @@ func printSummary(tld string, results []response) {
 	}
 }
 
-func printAll(tld string, results []response) {
-	fmt.Printf("rootcheck %s\n", tld)
+func printDomainSummary(target target, parentResults []response) {
+	alive := 0
+	for _, res := range parentResults {
+		if res.Err == nil {
+			alive++
+		}
+	}
+	fmt.Printf("\nqueried %d %s parent servers for %s, %d responded\n\n", len(parentResults), target.TLD, target.Name, alive)
+
+	nsRecords := consensusRecords(parentResults, typeNS)
+	if len(nsRecords) == 0 {
+		fmt.Println("No domain NS delegation records found in parent responses.")
+	} else {
+		fmt.Println("Domain NS delegation from parent:")
+		for _, rec := range nsRecords {
+			fmt.Printf("  %s  %d  IN  NS  %s\n", rec.Name, rec.TTL, rec.Data)
+		}
+	}
+
+	dsRecords := consensusRecords(parentResults, typeDS)
+	if len(dsRecords) > 0 {
+		fmt.Println("\nDomain DS records from parent:")
+		for _, rec := range dsRecords {
+			fmt.Printf("  %s  %d  IN  DS  %s\n", rec.Name, rec.TTL, rec.Data)
+		}
+	}
+
+	glueRecords := consensusGlue(parentResults)
+	if len(glueRecords) > 0 {
+		fmt.Println("\nDomain glue from parent additional section:")
+		for _, rec := range glueRecords {
+			fmt.Printf("  %s  %d  IN  %s  %s\n", rec.Name, rec.TTL, typeName(rec.Type), rec.Data)
+		}
+	}
+
+	fmt.Println("\nParent server status:")
+	for _, res := range parentResults {
+		if res.Err != nil {
+			fmt.Printf("  %-20s %-39s error: %v\n", res.Server.Name, res.Address, res.Err)
+			continue
+		}
+		fmt.Printf("  %-20s %-39s rcode=%s authority=%d additional=%d %s\n",
+			res.Server.Name, res.Address, rcodeName(res.RCode), len(res.Authority), len(res.Additional), res.Duration.Round(time.Millisecond))
+	}
+}
+
+func printAll(target target, rootResults, parentResults []response) {
+	fmt.Printf("rootcheck %s\n", target.Name)
+	printAllResponses("root responses", rootResults)
+	if !target.IsTLD {
+		printAllResponses("parent responses", parentResults)
+	}
+}
+
+func printAllResponses(title string, results []response) {
+	fmt.Printf("\n%s\n", title)
 	for _, res := range results {
 		fmt.Printf("\n%s (%s)\n", res.Server.Name, res.Address)
 		if res.Err != nil {

@@ -1,7 +1,8 @@
 # rootcheck
 
-`rootcheck` asks the DNS root servers directly what they have for a domain's
-top-level domain.
+`rootcheck` asks the DNS root servers directly for a TLD delegation. When you
+pass a full domain, it follows the root referral to the parent registry servers
+and reports that domain's NS delegation.
 
 ```sh
 go build -o rootcheck .
@@ -11,8 +12,9 @@ go build -o rootcheck .
 ```
 
 By default it queries all 13 root servers over IPv4, summarizes the delegation
-records they return, and shows each root server's response status. It does not
-use your recursive resolver.
+records they return, and shows each root server's response status. For full
+domains, it also queries the parent registry servers found through root glue.
+It does not use your recursive resolver.
 
 Flags:
 

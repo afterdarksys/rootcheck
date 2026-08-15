@@ -25,6 +25,26 @@ func TestTLDFromInput(t *testing.T) {
 	}
 }
 
+func TestTargetFromInput(t *testing.T) {
+	tests := map[string]target{
+		"example.com":                 {Name: "example.com.", TLD: "com.", IsTLD: false},
+		"example.com.":                {Name: "example.com.", TLD: "com.", IsTLD: false},
+		"https://www.example.co.uk/x": {Name: "www.example.co.uk.", TLD: "uk.", IsTLD: false},
+		"io":                          {Name: "io.", TLD: "io.", IsTLD: true},
+		"XN--P1AI":                    {Name: "xn--p1ai.", TLD: "xn--p1ai.", IsTLD: true},
+	}
+
+	for input, want := range tests {
+		got, err := targetFromInput(input)
+		if err != nil {
+			t.Fatalf("targetFromInput(%q) returned error: %v", input, err)
+		}
+		if got != want {
+			t.Fatalf("targetFromInput(%q) = %#v, want %#v", input, got, want)
+		}
+	}
+}
+
 func TestNormalizeFlagArgs(t *testing.T) {
 	got := normalizeFlagArgs([]string{"example.com", "--all", "--timeout", "1s", "-ip=6"})
 	want := []string{"-all", "-timeout", "1s", "-ip=6", "example.com"}
