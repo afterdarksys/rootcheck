@@ -5,11 +5,20 @@ pass a full domain, it follows the root referral to the parent registry servers
 and reports that domain's NS delegation.
 
 ```sh
-go build -o rootcheck .
+make
 ./rootcheck example.com
 ./rootcheck io
 ./rootcheck example.com -s
 ./rootcheck example.com --all
+```
+
+Build and test targets:
+
+```sh
+make build
+make test
+make install
+make clean
 ```
 
 By default it queries all 13 root servers over IPv4, summarizes the delegation
