@@ -1,1 +1,4 @@
 rootcheck
+
+# Agent runtime state (oh-my-claudecode)
+.omc/
